@@ -1,0 +1,21 @@
+command:
+  - "python"
+  - "-m"
+  - "uvicorn"
+  - "app:app"
+  - "--host"
+  - "0.0.0.0"
+  - "--port"
+  - "8000"
+
+env:
+  - name: ENDPOINT_NAME
+    value: "${LAKEBASE_INSTANCE}"
+  - name: PGSSLMODE
+    value: "require"
+  - name: DBSQL_WAREHOUSE_ID
+    value: "${DBSQL_WAREHOUSE_ID}"
+  - name: UC_CATALOG
+    value: "${UC_CATALOG}"
+  - name: UC_SCHEMA
+    value: "${UC_SCHEMA}"

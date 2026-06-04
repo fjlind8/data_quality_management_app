@@ -1,0 +1,13 @@
+[project]
+name = "data-quality-management"
+version = "0.1.0"
+description = "Data Quality Management demo app for Databricks Apps"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "psycopg[binary,pool]>=3.2.0",
+    "databricks-sdk>=0.40.0",
+    "pydantic>=2.0.0",
+    "python-multipart>=0.0.9",
+]

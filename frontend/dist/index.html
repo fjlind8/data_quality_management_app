@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Data Quality Management</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms"></script>
+  <script>
+    tailwind.config = {
+      theme: { extend: { colors: { accent: '#FF3621', 'accent-hover': '#E12D1B' } } }
+    }
+  </script>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+    [x-cloak] { display: none !important; }
+  </style>
+</head>
+<body class="bg-gray-50 text-gray-900">
+  <div id="root"></div>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "preact":           "https://esm.sh/preact@10.24.3",
+      "preact/hooks":     "https://esm.sh/preact@10.24.3/hooks",
+      "htm/preact":       "https://esm.sh/htm@3.1.1/preact?deps=preact@10.24.3"
+    }
+  }
+  </script>
+
+  <script type="module">
+    import { render } from 'preact';
+    import { useState, useEffect, useMemo } from 'preact/hooks';
+    import { html } from 'htm/preact';
+
+    // ---------- API ----------
+    const API = {
+      async get(path) {
+        const r = await fetch(path);
+        if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+        return r.json();
+      },
+      async post(path, body) {
+        const r = await fetch(path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+        return r.json();
+      },
+      listTables:               () => API.get('/api/tables'),
+      getColumns:               (t) => API.get(`/api/tables/${encodeURIComponent(t)}/columns`),
+      listMetadataRequests:     (params) => {
+        const q = new URLSearchParams();
+        if (params?.requested_by) q.set('requested_by', params.requested_by);
+        if (params?.status)       q.set('status', params.status);
+        const qs = q.toString();
+        return API.get(`/api/metadata-requests${qs ? '?' + qs : ''}`);
+      },
+      createMetadataRequest:    (body) => API.post('/api/metadata-requests', body),
+      approveRequest:           (id, reviewer) => API.post(`/api/metadata-requests/${id}/approve`, { reviewer }),
+      rejectRequest:            (id, reviewer, rejection_reason) =>
+                                  API.post(`/api/metadata-requests/${id}/reject`, { reviewer, rejection_reason }),
+      triageQueue:              () => API.get('/api/triage/queue'),
+      triageDecision:           (body) => API.post('/api/triage/decisions', body),
+      triageStatus:             () => API.get('/api/triage/status'),
+      triageRunNow:             () => API.post('/api/triage/run-now'),
+    };
+
+    // ---------- Header ----------
+    function Header({ role, setRole }) {
+      const display = role === 'business' ? 'Demo Business User' : 'Demo Steward';
+      return html`
+        <header class="border-b border-gray-200 bg-white">
+          <div class="mx-auto flex max-w-7xl items-center justify-between px-6 py-3">
+            <div class="flex items-center gap-2">
+              <div class="h-7 w-7 rounded bg-accent"></div>
+              <div>
+                <div class="text-sm font-semibold leading-tight">Data Quality Management</div>
+                <div class="text-xs leading-tight text-gray-500">Demo · ${display}</div>
+              </div>
+            </div>
+            <div class="inline-flex rounded-md border border-gray-200 bg-gray-50 p-0.5 text-sm">
+              <button onClick=${() => setRole('business')}
+                class=${`rounded px-3 py-1 transition ${role === 'business' ? 'bg-white shadow-sm font-medium' : 'text-gray-600 hover:text-gray-900'}`}>
+                Business User
+              </button>
+              <button onClick=${() => setRole('steward')}
+                class=${`rounded px-3 py-1 transition ${role === 'steward' ? 'bg-white shadow-sm font-medium' : 'text-gray-600 hover:text-gray-900'}`}>
+                Data Steward
+              </button>
+            </div>
+          </div>
+        </header>
+      `;
+    }
+
+    // ---------- Status Badge ----------
+    function StatusBadge({ status }) {
+      const styles = {
+        PENDING:  'bg-amber-50 text-amber-800 ring-amber-200',
+        APPROVED: 'bg-emerald-50 text-emerald-800 ring-emerald-200',
+        REJECTED: 'bg-rose-50 text-rose-800 ring-rose-200',
+      }[status] || 'bg-gray-50 text-gray-700 ring-gray-200';
+      return html`<span class=${`inline-flex rounded px-2 py-0.5 text-xs font-medium ring-1 ring-inset ${styles}`}>${status}</span>`;
+    }
+
+    // ---------- Business User ----------
+    function BusinessUser({ displayName }) {
+      const [tables, setTables]               = useState([]);
+      const [selectedTable, setSelectedTable] = useState('');
+      const [columns, setColumns]             = useState([]);
+      const [selectedColumn, setSelectedColumn] = useState('');
+      const [proposed, setProposed]           = useState('');
+      const [rationale, setRationale]         = useState('');
+      const [submitting, setSubmitting]       = useState(false);
+      const [requests, setRequests]           = useState([]);
+      const [error, setError]                 = useState('');
+
+      useEffect(() => {
+        API.listTables().then(r => setTables(r.tables || [])).catch(e => setError(String(e)));
+      }, []);
+
+      useEffect(() => {
+        if (!selectedTable) { setColumns([]); return; }
+        setSelectedColumn('');
+        API.getColumns(selectedTable).then(r => setColumns(r.columns || [])).catch(e => setError(String(e)));
+      }, [selectedTable]);
+
+      const refreshRequests = () =>
+        API.listMetadataRequests({ requested_by: displayName }).then(r => setRequests(r.requests || []));
+
+      useEffect(() => { refreshRequests().catch(() => {}); }, [displayName]);
+
+      const currentColumn = columns.find(c => c.column_name === selectedColumn);
+
+      async function submit(e) {
+        e.preventDefault();
+        if (!selectedTable || !selectedColumn || !proposed.trim()) return;
+        setSubmitting(true); setError('');
+        try {
+          await API.createMetadataRequest({
+            table_name:       selectedTable,
+            column_name:      selectedColumn,
+            current_comment:  currentColumn?.comment || '',
+            proposed_comment: proposed,
+            rationale,
+            requested_by:     displayName,
+          });
+          setProposed(''); setRationale(''); setSelectedColumn('');
+          await refreshRequests();
+        } catch (e) {
+          setError(String(e.message || e));
+        } finally {
+          setSubmitting(false);
+        }
+      }
+
+      return html`
+        <div class="mx-auto max-w-7xl space-y-6 px-6 py-6">
+          <div>
+            <h2 class="text-xl font-semibold">Submit Metadata Request</h2>
+            <p class="text-sm text-gray-500">
+              Propose changes to column descriptions. A data steward will review and apply approved changes to Unity Catalog.
+            </p>
+          </div>
+
+          ${error && html`<div class="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">${error}</div>`}
+
+          <form onSubmit=${submit} class="rounded-lg border border-gray-200 bg-white p-5 shadow-sm">
+            <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div>
+                <label class="mb-1 block text-xs font-medium text-gray-700">Table</label>
+                <select required value=${selectedTable} onChange=${(e) => setSelectedTable(e.target.value)}
+                  class="w-full rounded border border-gray-300 bg-white px-3 py-2 text-sm">
+                  <option value="">Select a table</option>
+                  ${tables.map(t => html`<option key=${t} value=${t}>${t}</option>`)}
+                </select>
+              </div>
+              <div>
+                <label class="mb-1 block text-xs font-medium text-gray-700">Column</label>
+                <select required value=${selectedColumn} onChange=${(e) => setSelectedColumn(e.target.value)}
+                  disabled=${!selectedTable}
+                  class="w-full rounded border border-gray-300 bg-white px-3 py-2 text-sm disabled:bg-gray-50">
+                  <option value="">Select a column</option>
+                  ${columns.map(c => html`<option key=${c.column_name} value=${c.column_name}>${c.column_name} (${c.data_type})</option>`)}
+                </select>
+              </div>
+            </div>
+
+            ${currentColumn && html`
+              <div class="mt-4 rounded border border-gray-200 bg-gray-50 p-3">
+                <div class="text-xs font-medium uppercase tracking-wide text-gray-500">Current comment</div>
+                <div class="mt-1 text-sm text-gray-800">
+                  ${currentColumn.comment ? currentColumn.comment : html`<span class="italic text-gray-400">(no comment set)</span>`}
+                </div>
+              </div>
+            `}
+
+            <div class="mt-4">
+              <label class="mb-1 block text-xs font-medium text-gray-700">Proposed new comment</label>
+              <textarea required rows="3" value=${proposed} onInput=${(e) => setProposed(e.target.value)}
+                placeholder="Describe what this column means, where it comes from, and how it should be used."
+                class="w-full rounded border border-gray-300 bg-white px-3 py-2 text-sm"></textarea>
+            </div>
+
+            <div class="mt-3">
+              <label class="mb-1 block text-xs font-medium text-gray-700">Rationale (optional)</label>
+              <input value=${rationale} onInput=${(e) => setRationale(e.target.value)}
+                placeholder="Why this change is needed"
+                class="w-full rounded border border-gray-300 bg-white px-3 py-2 text-sm" />
+            </div>
+
+            <div class="mt-5 flex justify-end">
+              <button type="submit" disabled=${submitting || !selectedColumn || !proposed.trim()}
+                class="rounded bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-gray-300">
+                ${submitting ? 'Submitting…' : 'Submit request'}
+              </button>
+            </div>
+          </form>
+
+          <div>
+            <h3 class="mb-3 text-base font-semibold">My requests</h3>
+            <div class="overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm">
+              <table class="min-w-full divide-y divide-gray-200 text-sm">
+                <thead class="bg-gray-50 text-left text-xs font-medium uppercase tracking-wide text-gray-500">
+                  <tr>
+                    <th class="px-4 py-2">Table</th>
+                    <th class="px-4 py-2">Column</th>
+                    <th class="px-4 py-2">Proposed</th>
+                    <th class="px-4 py-2">Status</th>
+                    <th class="px-4 py-2">Submitted</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-100">
+                  ${requests.length === 0
+                    ? html`<tr><td colspan="5" class="px-4 py-6 text-center text-sm text-gray-400">No requests yet. Submit one above.</td></tr>`
+                    : requests.map(r => html`
+                      <tr key=${r.id}>
+                        <td class="px-4 py-2 font-mono text-xs text-gray-700">${r.table_name}</td>
+                        <td class="px-4 py-2 font-mono text-xs text-gray-700">${r.column_name}</td>
+                        <td class="px-4 py-2 max-w-md truncate text-gray-800" title=${r.proposed_comment}>${r.proposed_comment}</td>
+                        <td class="px-4 py-2">${StatusBadge({ status: r.status })}</td>
+                        <td class="px-4 py-2 text-xs text-gray-500">${new Date(r.created_at).toLocaleString()}</td>
+                      </tr>
+                    `)}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // ---------- Steward / Approvals ----------
+    function Approvals({ displayName }) {
+      const [pending, setPending] = useState([]);
+      const [error, setError]     = useState('');
+      const [busyId, setBusyId]   = useState(null);
+
+      const refresh = () => API.listMetadataRequests({ status: 'PENDING' })
+        .then(r => setPending(r.requests || []))
+        .catch(e => setError(String(e)));
+      useEffect(() => { refresh(); }, []);
+
+      async function approve(id) {
+        setBusyId(id); setError('');
+        try { await API.approveRequest(id, displayName); await refresh(); }
+        catch (e) { setError(String(e.message || e)); }
+        finally { setBusyId(null); }
+      }
+      async function reject(id) {
+        const reason = window.prompt('Rejection reason?');
+        if (!reason) return;
+        setBusyId(id); setError('');
+        try { await API.rejectRequest(id, displayName, reason); await refresh(); }
+        catch (e) { setError(String(e.message || e)); }
+        finally { setBusyId(null); }
+      }
+
+      return html`
+        <div class="space-y-4">
+          <div>
+            <h2 class="text-xl font-semibold">Pending metadata requests</h2>
+            <p class="text-sm text-gray-500">
+              Approve to issue an <code class="rounded bg-gray-100 px-1 text-xs">ALTER TABLE</code> against Unity Catalog. Reject with a reason.
+            </p>
+          </div>
+          ${error && html`<div class="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">${error}</div>`}
+          ${pending.length === 0
+            ? html`<div class="rounded-lg border border-dashed border-gray-300 bg-white py-12 text-center text-sm text-gray-400">No pending requests.</div>`
+            : html`<div class="space-y-3">${pending.map(r => html`
+                <div key=${r.id} class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
+                  <div class="mb-3 flex items-start justify-between gap-4">
+                    <div>
+                      <div class="font-mono text-sm text-gray-900">${r.table_name}.<span class="font-semibold">${r.column_name}</span></div>
+                      <div class="mt-0.5 text-xs text-gray-500">Requested by ${r.requested_by} · ${new Date(r.created_at).toLocaleString()}</div>
+                    </div>
+                    <div class="flex gap-2">
+                      <button onClick=${() => approve(r.id)} disabled=${busyId === r.id}
+                        class="rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50">Approve</button>
+                      <button onClick=${() => reject(r.id)} disabled=${busyId === r.id}
+                        class="rounded border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50">Reject</button>
+                    </div>
+                  </div>
+                  <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <div class="rounded border border-gray-200 bg-gray-50 p-3">
+                      <div class="text-xs font-medium uppercase tracking-wide text-gray-500">Current</div>
+                      <div class="mt-1 text-sm text-gray-800">${r.current_comment || html`<span class="italic text-gray-400">(no comment set)</span>`}</div>
+                    </div>
+                    <div class="rounded border border-emerald-200 bg-emerald-50 p-3">
+                      <div class="text-xs font-medium uppercase tracking-wide text-emerald-800">Proposed</div>
+                      <div class="mt-1 text-sm text-gray-900">${r.proposed_comment}</div>
+                    </div>
+                  </div>
+                  ${r.rationale && html`<div class="mt-3 text-sm text-gray-600"><span class="font-medium text-gray-700">Rationale:</span> ${r.rationale}</div>`}
+                </div>
+              `)}</div>`}
+        </div>
+      `;
+    }
+
+    // ---------- Steward / Triage ----------
+    function Triage({ displayName }) {
+      const [rows, setRows]         = useState([]);
+      const [counts, setCounts]     = useState({});
+      const [status, setStatus]     = useState({});
+      const [error, setError]       = useState('');
+      const [editing, setEditing]   = useState(null);
+      const [newValue, setNewValue] = useState('');
+      const [busy, setBusy]         = useState(null);
+      const [running, setRunning]   = useState(false);
+      const [flash, setFlash]       = useState('');
+
+      const refresh = async () => {
+        try {
+          const [q, s] = await Promise.all([API.triageQueue(), API.triageStatus()]);
+          setRows(q.pending || []);
+          setCounts(q.counts || {});
+          setStatus(s || {});
+        } catch (e) { setError(String(e.message || e)); }
+      };
+      useEffect(() => { refresh(); const t = setInterval(refresh, 8000); return () => clearInterval(t); }, []);
+
+      async function decide(record_id, decision, value, notes) {
+        setBusy(record_id); setError('');
+        try {
+          await API.triageDecision({ record_id, decision, new_value: value, notes, decided_by: displayName });
+          setEditing(null); setNewValue('');
+          await refresh();
+        } catch (e) { setError(String(e.message || e)); }
+        finally { setBusy(null); }
+      }
+      async function escalate(record_id) {
+        const notes = window.prompt('Escalation notes (will appear in the Slack message)?') || '';
+        await decide(record_id, 'ESCALATED', undefined, notes);
+      }
+      async function runNow() {
+        setRunning(true); setError(''); setFlash('');
+        try {
+          await API.triageRunNow();
+          setFlash('Pipeline triggered. Refreshing in a few seconds…');
+          setTimeout(() => { refresh(); setFlash(''); }, 5000);
+        } catch (e) { setError(String(e.message || e)); }
+        finally { setRunning(false); }
+      }
+
+      return html`
+        <div class="space-y-4">
+          <div class="flex items-end justify-between">
+            <div>
+              <h2 class="text-xl font-semibold">DQ Triage Queue</h2>
+              <p class="text-sm text-gray-500">Quarantined rows awaiting a decision.</p>
+            </div>
+            <div class="text-sm text-gray-600">
+              <span class="font-semibold text-emerald-700">${counts.corrected || 0}</span> corrected
+              <span class="mx-1.5 text-gray-300">·</span>
+              <span class="font-semibold text-gray-700">${counts.rejected || 0}</span> rejected
+              <span class="mx-1.5 text-gray-300">·</span>
+              <span class="font-semibold text-violet-700">${counts.escalated || 0}</span> escalated
+              <span class="mx-1.5 text-gray-300">·</span>
+              <span class="font-semibold text-amber-700">${counts.pending || 0}</span> pending
+              <span class="mx-1.5 text-gray-300">·</span>
+              <span class="text-gray-500">${counts.total || 0} total</span>
+            </div>
+          </div>
+
+          <details class="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm">
+            <summary class="cursor-pointer font-medium text-blue-900">How decisions are processed (event-driven)</summary>
+            <div class="mt-3 space-y-2 text-blue-900">
+              <p>Clicking an action <em>does not</em> immediately fix the data. Instead it appends an event to the
+                <code class="rounded bg-white px-1 text-xs">triage_decision_events</code> Delta table in Unity Catalog.
+                A <strong>Lakeflow Job</strong> tails that table every minute (or on-demand via "Run pipeline now")
+                and dispatches:</p>
+              <ul class="ml-5 list-disc space-y-0.5">
+                <li><strong>Correct</strong> → INSERT corrected row into the source table (events / customers); mark quarantine resolved.</li>
+                <li><strong>Reject</strong> → mark quarantine resolved with decision=REJECTED. The bad row is tombstoned, not propagated.</li>
+                <li><strong>Escalate</strong> → POST a Slack message + log to <code class="rounded bg-white px-1 text-xs">slack_outbox</code>; mark resolved.</li>
+              </ul>
+              <p class="text-xs text-blue-800">Until the dispatcher runs, the row is "in flight" — gone from the queue but
+                <code class="rounded bg-white px-1 text-xs">dq_quarantine.resolved</code> is still false.</p>
+            </div>
+          </details>
+
+          <div class="flex items-center gap-3 rounded-lg border border-gray-200 bg-white px-4 py-2.5 text-sm shadow-sm">
+            <div class="flex-1">
+              <span class="text-xs font-medium uppercase tracking-wide text-gray-500">Pipeline:</span>
+              <span class="ml-2 text-gray-700">
+                ${status.last_run_at
+                  ? html`last applied <span class="font-medium">${new Date(status.last_run_at).toLocaleString()}</span>`
+                  : html`<span class="italic text-gray-400">never run</span>`}
+              </span>
+              <span class="mx-2 text-gray-300">·</span>
+              <span class="font-semibold text-gray-900">${status.pending || 0}</span>
+              <span class="text-gray-600"> events queued</span>
+              ${(status.failed || 0) > 0 && html`
+                <span class="mx-2 text-gray-300">·</span>
+                <span class="font-semibold text-rose-700">${status.failed} failed</span>
+              `}
+            </div>
+            <button onClick=${runNow} disabled=${running}
+              class="inline-flex items-center gap-1.5 rounded bg-gray-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-gray-800 disabled:opacity-50">
+              ${running ? 'Triggering…' : 'Run pipeline now'}
+            </button>
+          </div>
+
+          ${flash && html`<div class="rounded border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900">${flash}</div>`}
+          ${error && html`<div class="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">${error}</div>`}
+          <div class="overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm">
+            <table class="min-w-full divide-y divide-gray-200 text-sm">
+              <thead class="bg-gray-50 text-left text-xs font-medium uppercase tracking-wide text-gray-500">
+                <tr>
+                  <th class="px-4 py-2">Source table</th>
+                  <th class="px-4 py-2">Column</th>
+                  <th class="px-4 py-2">Bad value</th>
+                  <th class="px-4 py-2">Failure reason</th>
+                  <th class="px-4 py-2">Flagged at</th>
+                  <th class="px-4 py-2 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-gray-100">
+                ${rows.length === 0
+                  ? html`<tr><td colspan="6" class="px-4 py-12 text-center text-sm text-gray-400">Queue is clear. Nothing to triage.</td></tr>`
+                  : rows.map(r => html`
+                    <tr key=${r.record_id} class="align-top">
+                      <td class="px-4 py-3 font-mono text-xs text-gray-700">${r.source_table}</td>
+                      <td class="px-4 py-3 font-mono text-xs text-gray-700">${r.column_name}</td>
+                      <td class="px-4 py-3 font-mono text-xs"><code class="rounded bg-rose-50 px-1.5 py-0.5 text-rose-800">${r.bad_value}</code></td>
+                      <td class="px-4 py-3 text-gray-700">${r.failure_reason}</td>
+                      <td class="px-4 py-3 text-xs text-gray-500">${r.flagged_at}</td>
+                      <td class="px-4 py-3 text-right">
+                        ${editing === r.record_id
+                          ? html`<div class="inline-flex items-center gap-2">
+                              <input autofocus value=${newValue} onInput=${(e) => setNewValue(e.target.value)} placeholder="New value"
+                                class="w-32 rounded border border-gray-300 px-2 py-1 text-sm" />
+                              <button onClick=${() => decide(r.record_id, 'CORRECTED', newValue)}
+                                disabled=${!newValue || busy === r.record_id}
+                                class="rounded bg-emerald-600 px-2 py-1 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50">Save</button>
+                              <button onClick=${() => { setEditing(null); setNewValue(''); }}
+                                class="text-xs text-gray-500 hover:text-gray-700">Cancel</button>
+                            </div>`
+                          : html`<div class="inline-flex gap-1.5">
+                              <button onClick=${() => { setEditing(r.record_id); setNewValue(''); }}
+                                class="rounded border border-gray-300 bg-white px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50">Correct</button>
+                              <button onClick=${() => decide(r.record_id, 'REJECTED')} disabled=${busy === r.record_id}
+                                class="rounded border border-gray-300 bg-white px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50">Reject</button>
+                              <button onClick=${() => escalate(r.record_id)} disabled=${busy === r.record_id}
+                                class="rounded border border-gray-300 bg-white px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50">Escalate</button>
+                            </div>`}
+                      </td>
+                    </tr>
+                  `)}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    // ---------- Steward (tabs) ----------
+    function Steward({ displayName }) {
+      const [tab, setTab] = useState('approvals');
+      return html`
+        <div class="mx-auto max-w-7xl px-6 py-6">
+          <div class="mb-5 inline-flex rounded-md border border-gray-200 bg-white p-0.5 text-sm shadow-sm">
+            <button onClick=${() => setTab('approvals')}
+              class=${`rounded px-4 py-1.5 transition ${tab === 'approvals' ? 'bg-gray-900 text-white' : 'text-gray-600 hover:text-gray-900'}`}>Approvals</button>
+            <button onClick=${() => setTab('triage')}
+              class=${`rounded px-4 py-1.5 transition ${tab === 'triage' ? 'bg-gray-900 text-white' : 'text-gray-600 hover:text-gray-900'}`}>DQ Triage</button>
+          </div>
+          ${tab === 'approvals' ? html`<${Approvals} displayName=${displayName} />` : html`<${Triage} displayName=${displayName} />`}
+        </div>
+      `;
+    }
+
+    // ---------- App ----------
+    function App() {
+      const [role, setRole] = useState('business');
+      const displayName = role === 'business' ? 'Demo Business User' : 'Demo Steward';
+      return html`
+        <${Header} role=${role} setRole=${setRole} />
+        ${role === 'business' ? html`<${BusinessUser} displayName=${displayName} />` : html`<${Steward} displayName=${displayName} />`}
+      `;
+    }
+
+    render(html`<${App} />`, document.getElementById('root'));
+  </script>
+</body>
+</html>

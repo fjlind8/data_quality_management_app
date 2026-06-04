@@ -1,0 +1,140 @@
+bundle:
+  name: data-quality-management
+
+# Values are supplied from the environment via the BUNDLE_VAR_<name> convention.
+# `.env` exports BUNDLE_VAR_* (mapped from the human-named vars) — source it
+# before running `databricks bundle deploy`. There is no `${env.X}` namespace
+# in bundles, so env vars must come through BUNDLE_VAR_* (or --var).
+variables:
+  warehouse_id:
+    description: "SQL warehouse used for UC reads + ALTER TABLE on approval"
+  lakebase_instance:
+    description: "Lakebase Postgres instance name"
+  notification_email:
+    description: "Email for job notifications (escalation success/failure)"
+  app_service_principal_id:
+    description: "Client ID (UUID) of the App's service principal. Populate after first deploy."
+    default: ""
+  app_url:
+    description: "Deployed app URL, used by the dispatcher to render escalation links"
+    default: ""
+  catalog:
+    description: "Unity Catalog containing the demo source tables"
+  schema:
+    description: "UC schema for events / customers / dq_quarantine"
+
+sync:
+  # app.yaml is generated (gitignored) but must be uploaded so the App gets its
+  # env vars (UC_CATALOG, warehouse, Lakebase). sync.include overrides .gitignore.
+  include:
+    - app.yaml
+  exclude:
+    - .git
+    - .venv
+    - .vscode
+    - .idea
+    - __pycache__
+    - "**/__pycache__"
+    - "*.pyc"
+    - .DS_Store
+    - node_modules
+    - frontend/node_modules
+    - frontend/src
+    - frontend/public
+    - frontend/package.json
+    - frontend/package-lock.json
+    - frontend/tsconfig.json
+    - frontend/tsconfig.node.json
+    - frontend/vite.config.ts
+    - frontend/postcss.config.js
+    - frontend/tailwind.config.js
+    - frontend/index.html
+    - scripts
+    - README.md
+    - DEPLOY.md
+    - main.py
+    - pyproject.toml
+    - .python-version
+    - .env
+    - .env.example
+    - app.yaml.template
+
+resources:
+  apps:
+    dqm:
+      name: data-quality-management
+      description: "Data quality management — metadata change requests + DQ triage"
+      source_code_path: ${workspace.file_path}
+      resources:
+        - name: database
+          description: "Lakebase Postgres for change-request + triage state"
+          database:
+            instance_name: ${var.lakebase_instance}
+            database_name: databricks_postgres
+            permission: CAN_CONNECT_AND_CREATE
+        - name: sql-warehouse
+          description: "Warehouse for UC reads + ALTER TABLE on approval"
+          sql_warehouse:
+            id: ${var.warehouse_id}
+            permission: CAN_USE
+
+  jobs:
+    dqm_escalation_email:
+      name: dqm-escalation-email
+      description: "Triggered once per escalation. on_success email carries a link to this run, whose output shows the full row details."
+      max_concurrent_runs: 20
+      timeout_seconds: 300
+      tasks:
+        - task_key: notify
+          notebook_task:
+            notebook_path: ${workspace.file_path}/pipelines/escalation_email_task
+          environment_key: serverless-env
+      environments:
+        - environment_key: serverless-env
+          spec:
+            client: "1"
+      email_notifications:
+        on_success:
+          - ${var.notification_email}
+        on_failure:
+          - ${var.notification_email}
+        no_alert_for_skipped_runs: true
+      permissions:
+        - service_principal_name: ${var.app_service_principal_id}
+          level: CAN_MANAGE_RUN
+
+    dqm_dispatcher:
+      name: dqm-triage-dispatcher
+      description: "Reads triage_decision_events and applies the steward's decisions: insert corrected rows, mark resolved, post Slack escalations."
+      schedule:
+        quartz_cron_expression: "0 0 0 * * ?"
+        timezone_id: UTC
+        pause_status: UNPAUSED
+      max_concurrent_runs: 1
+      timeout_seconds: 600
+      queue:
+        enabled: false
+      tasks:
+        - task_key: dispatch
+          notebook_task:
+            notebook_path: ${workspace.file_path}/pipelines/triage_dispatcher
+            base_parameters:
+              escalation_job_name: dqm-escalation-email
+              app_url: ${var.app_url}
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+          environment_key: serverless-env
+      environments:
+        - environment_key: serverless-env
+          spec:
+            client: "1"
+      permissions:
+        - service_principal_name: ${var.app_service_principal_id}
+          level: CAN_MANAGE_RUN
+
+targets:
+  dev:
+    mode: development
+    default: true
+    # workspace.host is read from the DATABRICKS_HOST env var (see .env)
+    # — bundle variable interpolation isn't supported for auth fields.
